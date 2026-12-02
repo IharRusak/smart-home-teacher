@@ -37,10 +37,14 @@ does not call scripts during learning. Existing mapping-style `intent_script`
 configuration is preserved; include-based or inline sections that cannot be
 merged safely are rejected without being overwritten.
 
-Alias learning uses Home Assistant's non-executing native-grammar probe. It is
-available only when HA reports exactly one unmatched entity `name` or `area`
-slot; the integration saves only that exact slot text as an alias. If the
-probe is unavailable, the integration fails closed and does not learn.
+Alias learning uses Home Assistant's non-executing native-grammar probe. A
+partial match can learn only the exact text of one unmatched entity `name` or
+`area` slot. A no-match standard command can learn an entity alias only when a
+literal name fragment uniquely identifies one exposed entity; the integration
+keeps it only if a second probe recognizes a built-in turn-on/turn-off intent
+with that exact `name` slot. No-match area aliases are not learned. If the
+probe is unavailable or validation fails, the integration does not retain the
+alias.
 
 To remove all learned custom intents, remove the managed `intent_script` block
 from `configuration.yaml`, the marked

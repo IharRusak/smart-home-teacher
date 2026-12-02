@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+from copy import copy
 from functools import lru_cache
 from pathlib import Path
 from string import Template
@@ -117,6 +118,39 @@ def _language_root(language: str) -> str:
     return language.replace("_", "-").split("-")[0].lower()
 
 
+def _effective_request_language(user_text: str, reported_language: str) -> str:
+    """Correct English metadata when the utterance is clearly written in Cyrillic."""
+    if _language_root(reported_language) == "en" and re.search(
+        r"[\u0400-\u04ff]", user_text
+    ):
+        return "ru"
+    return reported_language
+
+
+def _conversation_input_with_language(
+    user_input: ConversationInput, language: str
+) -> ConversationInput:
+    """Copy the request and override language without changing the caller's input."""
+    if getattr(user_input, "language", None) == language:
+        return user_input
+    probe_input = copy(user_input)
+    if probe_input is user_input:
+        raise RuntimeError(
+            "Unable to copy the request before overriding its probe language"
+        )
+    try:
+        object.__setattr__(probe_input, "language", language)
+    except (AttributeError, TypeError) as exc:
+        raise RuntimeError(
+            "Unable to set the effective language for Home Assistant's intent probe"
+        ) from exc
+    if getattr(probe_input, "language", None) != language:
+        raise RuntimeError(
+            "Home Assistant's intent probe input retained an unexpected language"
+        )
+    return probe_input
+
+
 def _normalise_text(value: str) -> str:
     """Normalize whitespace and punctuation for literal-fragment checks."""
     return " ".join(re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE))
@@ -138,6 +172,34 @@ def _clean_alias(value: Any, user_text: str) -> str | None:
     if f" {alias_normalized} " not in f" {utterance_normalized} ":
         return None
     return alias
+
+
+def _contains_name_fragment(alias: str, names: list[Any]) -> bool:
+    """Check that an alias is a complete word/phrase fragment of a known name."""
+    normalized_alias = _normalise_text(alias)
+    if not normalized_alias:
+        return False
+    return any(
+        isinstance(name, str)
+        and f" {normalized_alias} " in f" {_normalise_text(name)} "
+        for name in names
+    )
+
+
+def _matching_entity_ids_by_name_fragment(
+    alias: str,
+    entities: list[dict[str, Any]],
+) -> set[str]:
+    """Find exposed entities whose names or aliases contain the exact fragment."""
+    return {
+        item["entity_id"]
+        for item in entities
+        if isinstance(item.get("entity_id"), str)
+        and _contains_name_fragment(
+            alias,
+            [*item.get("names", []), *item.get("aliases", [])],
+        )
+    }
 
 
 def _alias_slot(native_match: dict[str, Any] | None) -> tuple[str, str] | None:
@@ -949,6 +1011,19 @@ class SmartHomeTeacherAgent(
                 worker_result, entities, areas, user_text
             )
             if worker_result is None:
+                if native_match.get("match") == "no_intent_match":
+                    _LOGGER.warning(
+                        "Learning trace stage=worker_validation request_id=%s "
+                        "attempt=%s status=invalid_output fallback=intent_analysis",
+                        request_id,
+                        attempt,
+                    )
+                    alias_result = {
+                        "type": "not_alias",
+                        "target_id": "",
+                        "alias": "",
+                    }
+                    break
                 _LOGGER.warning(
                     "Learning trace stage=worker_validation request_id=%s attempt=%s "
                     "status=invalid_output",
@@ -1325,6 +1400,46 @@ class SmartHomeTeacherAgent(
         """Enforce HA grammar evidence before approving alias learning."""
         alias_slot = _alias_slot(native_match)
         if result["type"] in {"entity_alias", "area_alias"}:
+            if native_match.get("match") == "no_intent_match":
+                if result["type"] != "entity_alias":
+                    return ["An area alias requires HA's unmatched area slot."]
+                target = next(
+                    (
+                        item
+                        for item in entities
+                        if item.get("entity_id") == result["target_id"]
+                    ),
+                    None,
+                )
+                if target is None:
+                    return ["Alias target is not in the exposed entity snapshot."]
+                if not _contains_name_fragment(
+                    result["alias"],
+                    [*target.get("names", []), *target.get("aliases", [])],
+                ):
+                    return ["Alias must be a literal fragment of the target's known name."]
+                if (
+                    _matching_entity_ids_by_name_fragment(result["alias"], entities)
+                    != {result["target_id"]}
+                ):
+                    return ["Alias fragment does not uniquely identify one exposed entity."]
+                if any(
+                    _contains_name_fragment(
+                        result["alias"],
+                        [area.get("name"), *area.get("aliases", [])],
+                    )
+                    for area in areas
+                ):
+                    return ["Alias fragment also matches an exposed area name."]
+                if SmartHomeTeacherAgent._alias_collision(
+                    result["alias"],
+                    result["target_id"],
+                    entities,
+                    areas,
+                    result["type"],
+                ):
+                    return ["Alias already matches an exposed entity or area name."]
+                return []
             expected_slot = "name" if result["type"] == "entity_alias" else "area"
             expected_type = (
                 "entity_alias"
@@ -1439,7 +1554,7 @@ class SmartHomeTeacherAgent(
         user_input: ConversationInput,
         language: str,
     ) -> str:
-        """Add an alias only when it fills HA's unmatched entity-name slot."""
+        """Add a grammar-slot alias or a verified, unique entity-name fragment."""
         alias = _clean_alias(alias_value, user_text)
         if not isinstance(entity_id, str) or not alias:
             return "Alias rejected: invalid entity_id or alias"
@@ -1447,11 +1562,12 @@ class SmartHomeTeacherAgent(
             return "Alias rejected: target was not in the exposed entity list sent to the model"
         baseline = _native_match_evidence(native_match)
         slot = _alias_slot(baseline)
-        if (
-            slot is None
-            or slot[0] != "name"
-            or _normalise_text(slot[1]) != _normalise_text(alias)
-        ):
+        fills_name_slot = (
+            slot is not None
+            and slot[0] == "name"
+            and _normalise_text(slot[1]) == _normalise_text(alias)
+        )
+        if not fills_name_slot and baseline["match"] != "no_intent_match":
             return "Alias rejected: it does not fill HA's unmatched entity-name slot"
         current_match = await self._async_debug_recognize(user_input)
         current_evidence = _native_match_evidence(current_match)
@@ -1464,6 +1580,31 @@ class SmartHomeTeacherAgent(
         entry = registry.async_get(entity_id)
         if entry is None:
             return "Alias rejected: entity has no Entity Registry entry"
+        if not fills_name_slot:
+            matching_entity_ids = set()
+            for candidate_state in self.hass.states.async_all():
+                candidate_id = candidate_state.entity_id
+                if not async_should_expose(
+                    self.hass, "conversation", candidate_id
+                ):
+                    continue
+                candidate_entry = registry.async_get(candidate_id)
+                candidate_names = [candidate_state.attributes.get("friendly_name")]
+                if candidate_entry:
+                    candidate_names.extend(
+                        [
+                            getattr(candidate_entry, "name", None),
+                            getattr(candidate_entry, "original_name", None),
+                            *getattr(candidate_entry, "aliases", []),
+                        ]
+                    )
+                if _contains_name_fragment(alias, candidate_names):
+                    matching_entity_ids.add(candidate_id)
+            if matching_entity_ids != {entity_id}:
+                return "Alias rejected: name fragment does not uniquely identify this exposed entity"
+            for area in ar.async_get(self.hass).async_list_areas():
+                if _contains_name_fragment(alias, [area.name, *area.aliases]):
+                    return "Alias rejected: name fragment also matches an exposed area"
         aliases = list(entry.aliases)
         alias_key = alias.casefold()
         for other_state in self.hass.states.async_all():
@@ -1491,10 +1632,19 @@ class SmartHomeTeacherAgent(
             verified = _native_match_evidence(
                 await self._async_debug_recognize(user_input)
             )
-            if (
-                verified.get("match") != "matched"
-                or verified.get("intent") != baseline.get("intent")
-            ):
+            if fills_name_slot:
+                intent_matches = (
+                    verified.get("match") == "matched"
+                    and verified.get("intent") == baseline.get("intent")
+                )
+            else:
+                intent_matches = (
+                    verified.get("match") == "matched"
+                    and verified.get("intent") in {"HassTurnOn", "HassTurnOff"}
+                    and _normalise_text(verified.get("slots", {}).get("name", ""))
+                    == _normalise_text(alias)
+                )
+            if not intent_matches:
                 registry.async_update_entity(entity_id, aliases=aliases)
                 return "Alias rejected: HA did not resolve the utterance after adding the alias"
         except Exception:
@@ -1576,7 +1726,8 @@ class SmartHomeTeacherAgent(
     ) -> ConversationResult:
         """Enqueue the request and immediately acknowledge it without waiting for Ollama."""
         user_text = user_input.text.strip()
-        language = user_input.language or self.hass.config.language
+        reported_language = user_input.language or self.hass.config.language
+        language = _effective_request_language(user_text, reported_language)
         request_id = None
         if user_text:
             request_id = uuid4().hex[:12]
@@ -1586,7 +1737,9 @@ class SmartHomeTeacherAgent(
                 "language": language,
                 "chat_messages": self._snapshot_chat_log(chat_log, user_text),
                 "assist_context": getattr(user_input, "extra_system_prompt", None) or "",
-                "conversation_input": user_input,
+                "conversation_input": _conversation_input_with_language(
+                    user_input, language
+                ),
             }
             _LOGGER.debug(
                 "Learning trace detail stage=assist_input request_id=%s text=%r "

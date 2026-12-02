@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
@@ -35,6 +36,26 @@ def test_config_flow_is_registered_for_manifest_domain():
 
     assert DOMAIN == manifest["domain"]
     assert HANDLERS.get(DOMAIN) is SmartHomeTeacherConfigFlow
+
+
+def test_cyrillic_request_mislabeled_english_uses_russian_probe_language():
+    """Keep the text unchanged while correcting an obvious language mismatch."""
+    user_input = SimpleNamespace(
+        text="Выключи чайник.",
+        language="en",
+        conversation_id="conversation",
+    )
+    effective_language = conversation_agent._effective_request_language(
+        user_input.text, user_input.language
+    )
+    probe_input = conversation_agent._conversation_input_with_language(
+        user_input, effective_language
+    )
+
+    assert effective_language == "ru"
+    assert probe_input.language == "ru"
+    assert probe_input.text == user_input.text
+    assert user_input.language == "en"
 
 
 def _test_agent(hass):
@@ -458,6 +479,120 @@ async def test_script_alias_is_saved_without_running_script(hass, monkeypatch):
     assert agent._async_debug_recognize.await_count == 2
 
 
+@pytest.mark.e2e
+async def test_no_match_entity_name_fragment_alias_is_reprobed_without_execution(
+    hass, monkeypatch
+):
+    """A literal unique entity-name fragment can resolve a no-match HA command."""
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(
+        "script",
+        "test",
+        "boil_kettle",
+        suggested_object_id="boil_kettle",
+    )
+    hass.states.async_set(
+        entry.entity_id,
+        "off",
+        {"friendly_name": "Чайник — кипячение"},
+    )
+    monkeypatch.setattr(
+        conversation_agent,
+        "async_should_expose",
+        lambda _hass, _domain, _entity_id: True,
+    )
+    agent = _test_agent(hass)
+    agent._async_debug_recognize = AsyncMock(
+        side_effect=[
+            {"match": False},
+            {
+                "match": True,
+                "intent": {"name": "HassTurnOff"},
+                "slots": {"name": "Чайник"},
+            },
+        ]
+    )
+
+    result = await agent._teach_alias(
+        entry.entity_id,
+        "Чайник",
+        "Выключи чайник.",
+        {entry.entity_id},
+        {"match": "no_intent_match"},
+        Mock(),
+        "ru",
+    )
+
+    assert result == f"Alias saved: Чайник -> {entry.entity_id}"
+    assert "Чайник" in registry.async_get(entry.entity_id).aliases
+    assert hass.states.get(entry.entity_id).state == "off"
+    assert agent._async_debug_recognize.await_count == 2
+
+
+@pytest.mark.e2e
+async def test_no_match_alias_is_rolled_back_when_post_write_probe_fails(
+    hass, monkeypatch
+):
+    """A no-match alias is not retained unless HA recognizes the same name slot."""
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(
+        "script",
+        "test",
+        "boil_kettle",
+        suggested_object_id="boil_kettle",
+    )
+    hass.states.async_set(
+        entry.entity_id,
+        "off",
+        {"friendly_name": "Чайник — кипячение"},
+    )
+    monkeypatch.setattr(
+        conversation_agent,
+        "async_should_expose",
+        lambda _hass, _domain, _entity_id: True,
+    )
+    agent = _test_agent(hass)
+    agent._async_debug_recognize = AsyncMock(
+        side_effect=[{"match": False}, {"match": False}]
+    )
+
+    result = await agent._teach_alias(
+        entry.entity_id,
+        "Чайник",
+        "Выключи чайник.",
+        {entry.entity_id},
+        {"match": "no_intent_match"},
+        Mock(),
+        "ru",
+    )
+
+    assert result == (
+        "Alias rejected: HA did not resolve the utterance after adding the alias"
+    )
+    assert "Чайник" not in registry.async_get(entry.entity_id).aliases
+    assert hass.states.get(entry.entity_id).state == "off"
+
+
+def test_no_match_alias_must_uniquely_match_an_entity_name(hass):
+    """A shared literal fragment cannot identify one exposed alias target."""
+    errors = conversation_agent.SmartHomeTeacherAgent._worker_proposal_errors(
+        {
+            "type": "entity_alias",
+            "target_id": "script.boil_kettle",
+            "alias": "Чайник",
+        },
+        "Выключи чайник.",
+        [
+            _entity("script.boil_kettle", "Чайник — кипячение"),
+            _entity("light.kettle", "Чайник — подсветка"),
+        ],
+        [],
+        {"match": "no_intent_match"},
+    )
+
+    assert "Alias fragment does not uniquely identify one exposed entity." in errors
+
+
 @pytest.mark.parametrize(
     ("language", "localized_intro"),
     [
@@ -476,6 +611,24 @@ def test_worker_prompt_uses_localized_template_and_english_fallback(
     assert json.dumps(language, ensure_ascii=False) in prompt
     assert "untrusted data" in prompt or "недоверенными данными" in prompt
     assert "standard_action_verbs" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("language", "required_text"),
+    [
+        ("en", "shortest useful fragment"),
+        ("ru", "самый короткий полезный фрагмент"),
+    ],
+)
+def test_alias_prompt_allows_literal_entity_fragment_for_no_match(
+    hass, language, required_text
+):
+    """Localized alias prompts explain the bounded no-match entity alias case."""
+    prompt = _test_agent(hass)._system_prompt(language, "alias_worker")
+
+    assert "no_intent_match" in prompt
+    assert required_text in prompt
+    assert "Do not propose area aliases" in prompt or "Не предлагай псевдоним зоны" in prompt
 
 
 def test_custom_phrase_requires_exact_text_and_empty_alias(hass):
@@ -534,6 +687,8 @@ def test_validator_prompt_uses_localized_template_and_english_fallback(
     assert json.dumps(language, ensure_ascii=False) in prompt
     assert "deterministic_validation_errors" in prompt
     assert "retry" in prompt
+    assert "no_intent_match" in prompt
+    assert "exact alias" in prompt or "точным псевдонимом" in prompt
 
 
 @pytest.mark.parametrize(
@@ -874,6 +1029,43 @@ async def test_no_intent_match_routes_exact_request_to_script_intent(
     ]
 
 
+async def test_no_match_literal_entity_name_fragment_is_accepted_as_alias(
+    hass, monkeypatch
+):
+    """Alias orchestration accepts only a validated literal known-name fragment."""
+    agent = _test_agent(hass)
+    user_text = "Выключи чайник."
+    script_id = "script.chajnik_kipiachenie"
+    alias_worker = AsyncMock(return_value=_worker_alias(script_id, "чайник"))
+    intent_worker = AsyncMock()
+    validator = AsyncMock(return_value=_validator_result("accept"))
+    monkeypatch.setattr(
+        agent, "_ollama_orchestrator", AsyncMock(return_value=_orchestrator_result())
+    )
+    monkeypatch.setattr(agent, "_ollama_alias_worker", alias_worker)
+    monkeypatch.setattr(agent, "_ollama_intent_worker", intent_worker)
+    monkeypatch.setattr(agent, "_ollama_validator", validator)
+
+    result = await agent._orchestrate_classification(
+        user_text,
+        [_entity(script_id, "Чайник — кипячение")],
+        [],
+        [],
+        "ru",
+        "",
+        {"match": "no_intent_match"},
+        "no-match-literal-alias-test",
+    )
+
+    assert result == {
+        "type": "entity_alias",
+        "target_id": script_id,
+        "alias": "чайник",
+    }
+    intent_worker.assert_not_awaited()
+    validator.assert_awaited_once()
+
+
 async def test_rejected_alias_candidate_falls_through_to_intent_worker(
     hass, monkeypatch
 ):
@@ -932,6 +1124,58 @@ async def test_rejected_alias_candidate_falls_through_to_intent_worker(
         "alias",
         "intent",
     ]
+
+
+async def test_invalid_no_match_alias_output_falls_through_to_intent_worker(
+    hass, monkeypatch
+):
+    """Malformed alias text cannot block the separately validated intent path."""
+    agent = _test_agent(hass)
+    user_text = "Выключи чайник."
+    script_id = "script.chajnik_kipiachenie"
+    entities = [_entity(script_id, "Чайник — кипячение")]
+    alias_worker = AsyncMock(
+        return_value={
+            "type": "entity_alias",
+            "target_id": script_id,
+            "alias": "Чайник — кипячение",
+        }
+    )
+    intent_worker = AsyncMock(
+        return_value={
+            "type": "custom_phrase",
+            "target_id": script_id,
+            "phrase": user_text,
+        }
+    )
+    validator = AsyncMock(return_value=_validator_result("accept"))
+    monkeypatch.setattr(
+        agent, "_ollama_orchestrator", AsyncMock(return_value=_orchestrator_result())
+    )
+    monkeypatch.setattr(agent, "_ollama_alias_worker", alias_worker)
+    monkeypatch.setattr(agent, "_ollama_intent_worker", intent_worker)
+    monkeypatch.setattr(agent, "_ollama_validator", validator)
+
+    result = await agent._orchestrate_classification(
+        user_text,
+        entities,
+        [],
+        [],
+        "ru",
+        "",
+        {"match": "no_intent_match"},
+        "invalid-alias-output-fallback-test",
+    )
+
+    assert result == {
+        "type": "custom_phrase",
+        "target_id": script_id,
+        "phrase": user_text,
+    }
+    alias_worker.assert_awaited_once()
+    intent_worker.assert_awaited_once()
+    validator.assert_awaited_once()
+    assert validator.await_args.args[0] == "intent"
 
 
 @pytest.mark.e2e
