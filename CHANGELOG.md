@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.5
+
+### Fixed
+- Store learned entity aliases in Home Assistant's Entity Registry using its aliases set.
+- Keep a learned alias only when Home Assistant's follow-up probe resolves the request to the selected entity. Grammar matches with no resolved target are rolled back.
+
+### Improved
+- Clarify the separation between entity aliases and fixed-target custom Assist phrases.
+
+### Safety
+- Alias verification uses Home Assistant's non-executing intent probe and never runs a device or script service.
+
 ## 1.2.1
 
 Repository extracted from the supplied Smart Home Teacher installer, preserving its embedded Home Assistant integration files and runtime behavior.
