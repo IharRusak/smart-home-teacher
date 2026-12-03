@@ -46,7 +46,9 @@ from exactly one exposed entity's known name or alias. Area aliases are not
 learned from a no-match probe. After writing either kind of alias, the
 integration re-probes without executing the intent and rolls back unless HA
 recognizes the utterance. For a no-match entity alias, HA must recognize a
-built-in turn-on/turn-off intent with the exact alias in its `name` slot.
+built-in turn-on/turn-off intent with the exact alias in its `name` slot and
+resolve exactly the selected entity in the probe's `targets` map. A grammar
+match with `targets: {}` is not a successful alias.
 
 Only a validator-approved `not_alias`, a rejected alias proposal, or a
 malformed alias-worker result can reach `intent_worker`, and only when HA
@@ -90,8 +92,9 @@ alias proposal is rejected when there is no native intent match.
 The validator independently checks each stage. Deterministic Python validation
 is authoritative for grammar gating, target membership, alias-slot equality or
 unique no-match entity-name fragments, collisions, exact phrase text and
-exposed-script domain. Each stage permits one feedback retry, then fails
-closed.
+exposed-script domain. Entity alias persistence additionally requires HA's
+post-write probe to resolve exactly the selected entity, not merely match the
+sentence grammar. Each stage permits one feedback retry, then fails closed.
 
 All model calls use Ollama structured outputs, temperature 0, and `think:
 false` for the configured Qwen3 model. Alias learning normally uses three

@@ -267,7 +267,7 @@ async def test_cleanup_service_removes_only_the_recorded_entity_alias(hass):
     )
     registry.async_update_entity(
         entry.entity_id,
-        aliases=["test-only alias", "keep this alias"],
+        aliases={"test-only alias", "keep this alias"},
     )
 
     await custom_actions.async_cleanup_learning_result(
@@ -281,7 +281,7 @@ async def test_cleanup_service_removes_only_the_recorded_entity_alias(hass):
         "cleanup-alias",
     )
 
-    assert registry.async_get(entry.entity_id).aliases == ["keep this alias"]
+    assert registry.async_get(entry.entity_id).aliases == {"keep this alias"}
 
 
 @pytest.mark.e2e
@@ -459,6 +459,7 @@ async def test_script_alias_is_saved_without_running_script(hass, monkeypatch):
                 "match": True,
                 "intent": {"name": "HassTurnOn"},
                 "unmatched_slots": {},
+                "targets": {entry.entity_id: {"matched": True}},
             },
         ]
     )
@@ -509,6 +510,7 @@ async def test_no_match_entity_name_fragment_alias_is_reprobed_without_execution
                 "match": True,
                 "intent": {"name": "HassTurnOff"},
                 "slots": {"name": "Чайник"},
+                "targets": {entry.entity_id: {"matched": True}},
             },
         ]
     )
@@ -567,7 +569,61 @@ async def test_no_match_alias_is_rolled_back_when_post_write_probe_fails(
     )
 
     assert result == (
-        "Alias rejected: HA did not resolve the utterance after adding the alias"
+        "Alias rejected: HA did not resolve the utterance to the selected "
+        "entity after adding the alias"
+    )
+    assert "Чайник" not in registry.async_get(entry.entity_id).aliases
+    assert hass.states.get(entry.entity_id).state == "off"
+
+
+@pytest.mark.e2e
+async def test_no_match_alias_is_rolled_back_when_target_is_unresolved(
+    hass, monkeypatch
+):
+    """A grammar match with an empty target map is not a successful alias."""
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(
+        "script",
+        "test",
+        "boil_kettle",
+        suggested_object_id="boil_kettle",
+    )
+    hass.states.async_set(
+        entry.entity_id,
+        "off",
+        {"friendly_name": "Чайник — кипячение"},
+    )
+    monkeypatch.setattr(
+        conversation_agent,
+        "async_should_expose",
+        lambda _hass, _domain, _entity_id: True,
+    )
+    agent = _test_agent(hass)
+    agent._async_debug_recognize = AsyncMock(
+        side_effect=[
+            {"match": False},
+            {
+                "match": True,
+                "intent": {"name": "HassTurnOff"},
+                "slots": {"name": "Чайник"},
+                "targets": {},
+            },
+        ]
+    )
+
+    result = await agent._teach_alias(
+        entry.entity_id,
+        "Чайник",
+        "Выключи чайник.",
+        {entry.entity_id},
+        {"match": "no_intent_match"},
+        Mock(),
+        "ru",
+    )
+
+    assert result == (
+        "Alias rejected: HA did not resolve the utterance to the selected "
+        "entity after adding the alias"
     )
     assert "Чайник" not in registry.async_get(entry.entity_id).aliases
     assert hass.states.get(entry.entity_id).state == "off"

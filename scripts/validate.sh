@@ -29,7 +29,7 @@ for path in root.rglob("*.json"):
 
 manifest = json.loads((component / "manifest.json").read_text(encoding="utf-8"))
 assert manifest["domain"] == "smart_home_teacher"
-assert manifest["version"] == "1.2.4"
+assert manifest["version"] == "1.2.5"
 assert manifest["config_flow"] is True
 print("Integration manifest checks OK")
 print("Static validation passed. Runtime HA/Ollama tests are not performed.")

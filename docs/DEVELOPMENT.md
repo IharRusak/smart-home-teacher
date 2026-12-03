@@ -35,7 +35,8 @@ For a full integration test, use a test Home Assistant instance and a reachable 
 7. Duplicate aliases and aliases owned by another exposed entity or area are rejected.
 8. A failed post-write grammar probe rolls back an entity or area alias. A
    no-match entity alias is retained only when HA recognizes a built-in
-   turn-on/turn-off intent with that exact `name` slot.
+   turn-on/turn-off intent with that exact `name` slot and resolves exactly
+   the selected entity in `targets`; an empty target map is rejected.
 9. `custom_phrase` accepts only an exact latest utterance and one exposed `script.*` when HA reports no intent match.
 10. A custom phrase generates a no-slot sentence and a fixed `script.turn_on` target in the managed `intent_script` configuration.
 11. Learning and native intent reload never call the target script or any device service.

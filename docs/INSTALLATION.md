@@ -42,9 +42,10 @@ partial match can learn only the exact text of one unmatched entity `name` or
 `area` slot. A no-match standard command can learn an entity alias only when a
 literal name fragment uniquely identifies one exposed entity; the integration
 keeps it only if a second probe recognizes a built-in turn-on/turn-off intent
-with that exact `name` slot. No-match area aliases are not learned. If the
-probe is unavailable or validation fails, the integration does not retain the
-alias.
+with that exact `name` slot and resolves the selected entity in `targets`.
+Merely matching the sentence with an empty target map is not sufficient.
+No-match area aliases are not learned. If the probe is unavailable or
+validation fails, the integration does not retain the alias.
 
 To remove all learned custom intents, remove the managed `intent_script` block
 from `configuration.yaml`, the marked

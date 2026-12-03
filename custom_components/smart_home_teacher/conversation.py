@@ -229,6 +229,7 @@ def _native_match_evidence(native_match: Any) -> dict[str, Any]:
             "intent": None,
             "sentence_template": "",
             "slots": {},
+            "targets": {},
             "unmatched_slots": {},
             "source": "",
         }
@@ -240,6 +241,7 @@ def _native_match_evidence(native_match: Any) -> dict[str, Any]:
         else None
     )
     slots = native_match.get("slots")
+    targets = native_match.get("targets")
     unmatched_slots = native_match.get("unmatched_slots")
     return {
         "match": (
@@ -261,6 +263,13 @@ def _native_match_evidence(native_match: Any) -> dict[str, Any]:
             if isinstance(key, str) and isinstance(value, str)
         }
         if isinstance(slots, dict)
+        else {},
+        "targets": {
+            entity_id: target.get("matched") is True
+            for entity_id, target in targets.items()
+            if isinstance(entity_id, str) and isinstance(target, dict)
+        }
+        if isinstance(targets, dict)
         else {},
         "unmatched_slots": {
             key: str(value)[:120]
@@ -1605,7 +1614,7 @@ class SmartHomeTeacherAgent(
             for area in ar.async_get(self.hass).async_list_areas():
                 if _contains_name_fragment(alias, [area.name, *area.aliases]):
                     return "Alias rejected: name fragment also matches an exposed area"
-        aliases = list(entry.aliases)
+        aliases = set(entry.aliases)
         alias_key = alias.casefold()
         for other_state in self.hass.states.async_all():
             other_entity_id = other_state.entity_id
@@ -1627,7 +1636,7 @@ class SmartHomeTeacherAgent(
             if any(name.casefold() == alias_key for name in [area.name, *area.aliases]):
                 return "Alias rejected: the same name or alias already belongs to an area"
 
-        registry.async_update_entity(entity_id, aliases=[*aliases, alias])
+        registry.async_update_entity(entity_id, aliases=aliases | {alias})
         try:
             verified = _native_match_evidence(
                 await self._async_debug_recognize(user_input)
@@ -1636,6 +1645,12 @@ class SmartHomeTeacherAgent(
                 intent_matches = (
                     verified.get("match") == "matched"
                     and verified.get("intent") == baseline.get("intent")
+                    and {
+                        target_id
+                        for target_id, matched in verified.get("targets", {}).items()
+                        if matched
+                    }
+                    == {entity_id}
                 )
             else:
                 intent_matches = (
@@ -1643,10 +1658,19 @@ class SmartHomeTeacherAgent(
                     and verified.get("intent") in {"HassTurnOn", "HassTurnOff"}
                     and _normalise_text(verified.get("slots", {}).get("name", ""))
                     == _normalise_text(alias)
+                    and {
+                        target_id
+                        for target_id, matched in verified.get("targets", {}).items()
+                        if matched
+                    }
+                    == {entity_id}
                 )
             if not intent_matches:
                 registry.async_update_entity(entity_id, aliases=aliases)
-                return "Alias rejected: HA did not resolve the utterance after adding the alias"
+                return (
+                    "Alias rejected: HA did not resolve the utterance to the selected "
+                    "entity after adding the alias"
+                )
         except Exception:
             registry.async_update_entity(entity_id, aliases=aliases)
             raise

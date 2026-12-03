@@ -548,10 +548,10 @@ async def async_cleanup_learning_result(
         entry = registry.async_get(target_id)
         if entry is None:
             raise HomeAssistantError("The test entity alias target no longer exists")
-        aliases = list(entry.aliases)
-        updated_aliases = [
+        aliases = set(entry.aliases)
+        updated_aliases = {
             alias for alias in aliases if alias.casefold() != value.casefold()
-        ]
+        }
         if len(updated_aliases) == len(aliases):
             raise HomeAssistantError("The test entity alias was not found")
         registry.async_update_entity(target_id, aliases=updated_aliases)
