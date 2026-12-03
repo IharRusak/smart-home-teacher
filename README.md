@@ -3,7 +3,7 @@
 Custom integration for Home Assistant that uses a local Ollama model to learn entity aliases and custom Assist phrases from fallback voice requests.
 
 - **Integration domain:** `smart_home_teacher`
-- **Version:** `1.2.2`
+- **Version:** `1.2.5`
 - **Python package:** `custom_components.smart_home_teacher`
 - **Runtime:** Home Assistant + Ollama API
 - **No host-side daemon and no Home Assistant long-lived token required.**
@@ -15,19 +15,20 @@ Custom integration for Home Assistant that uses a local Ollama model to learn en
 3. A non-executing Home Assistant grammar probe checks native coverage:
    - an existing match is left to Home Assistant;
    - one unmatched `name` or `area` slot may lead to an alias proposal;
-   - no intent match may lead to new-intent investigation.
-4. The orchestrator prepares a short factual brief. The `alias_worker` investigates only exact unmatched entity/area names, and a separate validator checks each result:
+   - a no-match standard command may lead to an entity-alias proposal when it contains a literal name fragment that uniquely identifies one exposed entity.
+4. The orchestrator prepares a short factual brief. The `alias_worker` investigates these bounded alias opportunities, and a separate validator checks each result:
    - a consistent result is accepted;
    - an incorrect or invalid result is rejected without persistence;
    - feedback may trigger one retry in the same branch.
-5. Only a validated `not_alias` result with no native intent match reaches `intent_worker`. It may propose the exact latest utterance as a no-slot intent bound to one clearly supported exposed script. The validator checks it independently.
-6. Smart Home Teacher never calls a script or device service. Learning a custom phrase writes a fixed-target `intent_script` entry and custom sentence; Home Assistant may run that script when Assist later recognizes the phrase.
+5. A validated entity alias is added to that entity's Home Assistant **Aliases** and learning stops; it does not create a system intent. The alias is retained only if a second non-executing probe resolves the request to exactly that entity. A grammar match with `targets: {}` is rejected and rolled back.
+6. When no safe alias applies, a no-match request may reach `intent_worker`. It can propose the exact latest utterance as a no-slot intent bound to one clearly supported exposed script. The validator checks it independently.
+7. Smart Home Teacher never calls a script or device service. Learning a custom phrase writes a fixed-target `intent_script` entry and custom sentence; Home Assistant may run that script when Assist later recognizes the phrase.
 
 Orchestrator, `alias_worker`, `intent_worker`, and validator are separate model roles coordinated by deterministic Python orchestration. All use the configured Ollama model (`qwen3:4b-instruct` by default); each call is constrained to a JSON schema, uses temperature 0, and disables Qwen3 thinking output. Alias learning normally uses three model calls; intent learning normally uses five. A single retry adds two calls.
 
-Entity aliases are stored in Home Assistant's Entity Registry. Learned custom phrase mappings are stored in `/config/smart_home_teacher/custom_actions.json`.
+Entity aliases are stored in the selected entity's **Aliases** in Home Assistant's Entity Registry. They are distinct from learned custom phrases: custom phrase mappings are stored in `/config/smart_home_teacher/custom_actions.json` and generate fixed-target native intents.
 
-Alias learning is allowed only when Home Assistant's native grammar probe reports exactly one unmatched `name` or `area` slot. The alias must exactly match that slot; standard verbs and other command text are not inferred or stripped.
+For a partial grammar match, an alias must exactly match the single unmatched `name` or `area` slot. For a no-match request, only an entity alias is allowed, and it must be a literal name fragment uniquely identifying one exposed entity. Home Assistant must then resolve the request to that exact entity in the follow-up probe; a grammar match without a target is not accepted. The integration does not infer aliases from command verbs or meaning.
 The native intent generator adds a managed block to `configuration.yaml`.
 Existing mapping-style `intent_script` entries are preserved; an unsupported
 include-style section is left untouched and the phrase is rejected with an
@@ -107,7 +108,7 @@ These values are currently constants in `custom_components/smart_home_teacher/co
 
 - The model selects a target from the exposed-entity list; the integration validates that the target was in that list.
 - A validator checks semantic consistency against the same exposed-entity snapshot, but this model-based check is not a formal guarantee. Ambiguity is retried once; unresolved ambiguity fails closed without saving.
-- Alias text must be a short literal fragment of the latest utterance. Duplicate aliases and aliases already owned by another exposed entity are rejected.
+- Alias text must be a short literal fragment of the latest utterance. No-match aliases must also be a fragment of the selected entity's known name or alias and uniquely identify that exposed entity. Duplicate aliases and aliases already owned by another exposed entity are rejected.
 - Alias targets may include exposed `script.*` entities; custom phrase targets must also be exposed `script.*` entities.
 - The validator does not receive live device state and cannot prove that a semantically plausible mapping is correct. Review the Entity Registry after learning events.
 - Smart Home Teacher does not call device services. It generates native Home Assistant custom sentences and fixed-target `intent_script` mappings; Home Assistant may execute the configured script on a future matching request.
